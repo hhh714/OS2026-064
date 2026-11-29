@@ -12,3 +12,5 @@
 /tags
 __pycache__/
 *.pyc
+/.vscode/
+/validation/
