@@ -2,11 +2,15 @@
 
 本分支存放 Lab5 代码，源码位于 `code/`。
 
-主要内容包括用户程序加载与用户态返回、系统调用分发、进程创建、执行新程序、等待与退出，以及地址空间复制和资源回收。用户内存采用预先映射方式，普通 fork 复制用户页面。
+主要内容包括用户程序加载与用户态返回、系统调用分发、进程创建、执行新程序、等待与退出，以及地址空间复制和资源回收。用户内存采用预先映射方式；普通 fork 使用写时复制（COW），先共享物理页，写入时再分离。
+
+实验报告见 [report/report.md](report/report.md)，COW 的页状态转换、内核写回、失败处理及 Dirty COW 分析见 [report/cow.md](report/cow.md)。
 
 ## 构建环境
 
 在 Linux 或 WSL Ubuntu 中使用 GNU Make、Python 3、`riscv64-unknown-elf-gcc`、`qemu-system-riscv64`、GDB 和 `bc`。GDB 可使用 `riscv64-unknown-elf-gdb` 或 `gdb-multiarch`；QEMU 通过默认 OpenSBI 启动内核。
+
+Makefile 自动探测编译器是否接受 `rv64imac_zicsr_zifencei`，不接受时选择 `rv64imac`；需要指定 ISA 时可通过 `RISCV_ARCH` 覆盖。
 
 ## 编译与运行
 
@@ -24,9 +28,10 @@ make qemu
 ```bash
 make grade
 python3 tools/check_user_programs.py
+python3 tools/check_cow.py
 ```
 
-`make grade` 使用临时目录注入评分测试，检查用户态异常、系统调用和进程控制等功能。额外测试脚本依次运行 `hello`、`forktree`、`waitkill`、`exectest`、`forkoom`，检查程序执行和资源回收；结束后恢复默认的 `hello` 映像，日志保存在 `obj/user-checks/`。
+`make grade` 使用临时目录注入评分测试，检查用户态异常、系统调用和进程控制等功能。额外测试脚本依次运行 `hello`、`forktree`、`waitkill`、`exectest`、`cowtest`、`forkoom`，检查程序执行和资源回收；结束后恢复默认的 `hello` 映像，日志保存在 `obj/user-checks/`。`check_cow.py` 在临时副本注入内核断言，直接核验物理页共享、权限、引用、失败回滚和内核写入路径，覆盖范围见 COW 文档。
 
 运行指定程序：
 
@@ -34,6 +39,7 @@ python3 tools/check_user_programs.py
 make run-forktree
 make run-exectest
 make run-forkoom
+make run-cowtest
 make build-hello
 ```
 

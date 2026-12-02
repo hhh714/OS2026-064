@@ -325,7 +325,7 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3：内核线程没有用户 mm；普通 fork 复制，CLONE_VM 显式共享。
+//lab5 function3：内核线程没有用户 mm；普通 fork 使用 COW，CLONE_VM 显式共享 mm。
 static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)
 {
     struct mm_struct *oldmm = current->mm, *mm;
@@ -564,7 +564,19 @@ int do_wait(int pid, int *code_store)
         if (child != NULL)
         {
             if (code_store != NULL)
-                *code_store = child->exit_code;
+            {
+                // wait 可能睡眠后再醒来，重新检查目标；内核写入同样必须处理 COW。
+                if (!user_mem_check(current->mm, (uintptr_t)code_store, sizeof(*code_store), 1))
+                {
+                    local_intr_restore(intr_flag);
+                    return -E_INVAL;
+                }
+                if (!copy_to_user(current->mm, code_store, &child->exit_code, sizeof(*code_store)))
+                {
+                    local_intr_restore(intr_flag);
+                    return -E_NO_MEM; // 结果尚未写回，不回收孩子，允许调用者重试。
+                }
+            }
             unhash_proc(child);
             remove_links(child);
             put_kstack(child);

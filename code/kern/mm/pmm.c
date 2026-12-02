@@ -350,7 +350,7 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 
-//lab5 function3：普通 fork 分配新物理页，复制内容并保留用户访问权限。
+//lab5 function3：保留立即复制/显式共享接口；普通 fork 使用下面的 COW 接口。
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
 {
     assert(start % PGSIZE == 0 && end % PGSIZE == 0 && USER_ACCESS(start, end));
@@ -365,12 +365,15 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
         if (*ptep & PTE_V)
         {
             struct Page *source = pte2page(*ptep), *page = source;
-            uint32_t perm = *ptep & (PTE_USER | PTE_A | PTE_D);
+            uint32_t perm = *ptep & (PTE_USER | PTE_A | PTE_D | PTE_COW);
             if (!share)
             {
                 if ((page = alloc_page()) == NULL)
                     return -E_NO_MEM;
                 memcpy(page2kva(page), page2kva(source), PGSIZE);
+                // 源页可能已处于 COW；立即复制出的私有页恢复原本的写权限。
+                if (perm & PTE_COW)
+                    perm = (perm & ~PTE_COW) | PTE_W;
             }
             int ret = page_insert(to, page, start, perm);
             if (ret != 0)
@@ -382,6 +385,52 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
         start += PGSIZE;
     }
     return 0;
+}
+
+
+// Challenge：共享用户物理页，仅把原本可写的映射标记为 COW。
+int copy_range_cow(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end)
+{
+    assert(to != from && start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+    int ret = 0;
+    bool intr_flag;
+    // 本实验单核；查表、增加引用、保护父映射之间不能调度其他线程。
+    local_intr_save(intr_flag);
+    while (start < end)
+    {
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep == NULL)
+        {
+            start = ROUNDUP(start + 1, PTSIZE);
+            continue;
+        }
+        if (*ptep & PTE_V)
+        {
+            if (!(*ptep & PTE_U))
+            {
+                ret = -E_INVAL;
+                break;
+            }
+            uint32_t perm = *ptep & (PTE_USER | PTE_A | PTE_D | PTE_COW);
+            if (perm & PTE_W)
+                perm = (perm & ~PTE_W) | PTE_COW;
+            // 先完成可能失败的子页表分配；page_insert 会增加物理页引用。
+            ret = page_insert(to, pte2page(*ptep), start, perm);
+            if (ret != 0)
+                break;
+            if (*ptep & PTE_W)
+            {
+                *ptep = (*ptep & ~PTE_W) | PTE_COW;
+                // 父进程可能缓存着可写翻译，返回用户态前必须失效。
+                tlb_invalidate(from, start);
+            }
+        }
+        start += PGSIZE;
+    }
+    local_intr_restore(intr_flag);
+    // 中途失败的子映射由调用者回收；父亲留下的 COW 页仍可正常写入。
+    return ret;
 }
 
 
@@ -429,7 +478,7 @@ int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
 // edited are the ones currently in use by the processor.
 void tlb_invalidate(pde_t *pgdir, uintptr_t la)
 {
-    asm volatile("sfence.vma %0" : : "r"(la));
+    asm volatile("sfence.vma %0" : : "r"(la) : "memory");
 }
 
 // pgdir_alloc_page - call alloc_page & page_insert functions to

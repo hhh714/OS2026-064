@@ -3,10 +3,16 @@
 #include <error.h>
 
 static int children[256];
+/* The loader eagerly maps BSS. COW shares this 96 MiB payload, but each child
+ * still needs its own page tables; at 128 MiB QEMU RAM, fork must exhaust memory
+ * before the 256-child limit without relying on child writes or scheduler timing. */
+static volatile unsigned char reservation[96 * 1024 * 1024];
 
 int main(void)
 {
     int count = 0, pid, code;
+    reservation[0] = 0x5a; /* retain the BSS section under --gc-sections */
+    assert(reservation[sizeof(reservation) - 1] == 0);
     while (count < 256) {
         pid = fork();
         if (pid == 0) {

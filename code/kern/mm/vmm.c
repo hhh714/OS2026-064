@@ -210,7 +210,7 @@ out:
     return ret;
 }
 
-//lab5 function3：先复制区域描述，再复制该区域实际映射的页面。
+//lab5 function3：复制区域描述；用户页面通过只读 COW 映射暂时共享。
 int dup_mmap(struct mm_struct *to, struct mm_struct *from)
 {
     assert(to != NULL && from != NULL && to->pgdir != NULL);
@@ -222,7 +222,7 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
                          vma->vm_flags, NULL);
         if (ret != 0)
             return ret;
-        ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 0);
+        ret = copy_range_cow(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end);
         if (ret != 0)
             return ret; // 调用者统一释放已经复制的区域、页面和页表。
     }
@@ -258,14 +258,92 @@ bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len
     return 1;
 }
 
+// 只处理合法的 COW 写入，不能把真正的只读页或未映射页升级为可写。
+int cow_resolve(struct mm_struct *mm, uintptr_t addr)
+{
+    int ret = -E_INVAL;
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    if (mm == NULL || mm->pgdir == NULL || addr < USERBASE || addr >= USERTOP)
+        goto out;
+    struct vma_struct *vma = find_vma(mm, addr);
+    if (vma == NULL || !(vma->vm_flags & VM_WRITE) ||
+        ((vma->vm_flags & VM_STACK) && addr < vma->vm_start + PGSIZE))
+        goto out;
+    uintptr_t va = ROUNDDOWN(addr, PGSIZE);
+    pte_t *ptep = get_pte(mm->pgdir, va, 0);
+    uint32_t required = PTE_V | PTE_U | PTE_R | PTE_COW;
+    if (ptep == NULL || (*ptep & required) != required || (*ptep & PTE_W))
+        goto out;
+    struct Page *old = pte2page(*ptep);
+    assert(page_ref(old) > 0);
+    uint32_t perm = (*ptep & (PTE_USER | PTE_A | PTE_D)) | PTE_W | PTE_A | PTE_D;
+    if (page_ref(old) == 1)
+    {
+        // 已经没有其他映射使用这页，无需再申请或复制物理页。
+        *ptep = pte_create(page2ppn(old), perm);
+        tlb_invalidate(mm->pgdir, va);
+        ret = 0;
+        goto out;
+    }
+    struct Page *page = alloc_page();
+    if (page == NULL)
+    {
+        ret = -E_NO_MEM;
+        goto out; // 申请失败时旧映射、内容和引用数都保持不变。
+    }
+    memcpy(page2kva(page), page2kva(old), PGSIZE);
+    ret = page_insert(mm->pgdir, page, va, perm);
+    if (ret != 0)
+        free_page(page);
+    else if (perm & PTE_X)
+        asm volatile("fence.i" ::: "memory");
+out:
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
 bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
 {
-    if (!user_mem_check(mm, (uintptr_t)dst, len, 1))
+    bool intr_flag, ok = 0;
+    local_intr_save(intr_flag);
+    uintptr_t addr = (uintptr_t)dst;
+    if (!user_mem_check(mm, addr, len, 1))
+        goto out;
+    if (mm == NULL || len == 0)
     {
-        return 0;
+        if (len != 0) memcpy(dst, src, len);
+        ok = 1;
+        goto out;
     }
-    memcpy(dst, src, len);
-    return 1;
+    uintptr_t end = addr + len;
+    // 先完成整段的私有化；中途内存不足时，不向用户写入一半结果。
+    for (uintptr_t va = ROUNDDOWN(addr, PGSIZE); va < end; va += PGSIZE)
+    {
+        pte_t *ptep = get_pte(mm->pgdir, va, 0);
+        if (!(*ptep & PTE_W) && cow_resolve(mm, va) != 0)
+            goto out;
+    }
+    const char *source = src;
+    while (addr < end)
+    {
+        // COW 可能换掉物理页，必须重新查表，不能复用处理前的物理地址。
+        pte_t *ptep = get_pte(mm->pgdir, addr, 0);
+        uint32_t required = PTE_V | PTE_U | PTE_W;
+        if (ptep == NULL || (*ptep & required) != required || (*ptep & PTE_COW))
+            goto out;
+        size_t count = PGSIZE - PGOFF(addr);
+        if (count > end - addr) count = end - addr;
+        memcpy((char *)page2kva(pte2page(*ptep)) + PGOFF(addr), source, count);
+        if (*ptep & PTE_X)
+            asm volatile("fence.i" ::: "memory");
+        source += count;
+        addr += count;
+    }
+    ok = 1;
+out:
+    local_intr_restore(intr_flag);
+    return ok;
 }
 
 // vmm_init - initialize virtual memory management
@@ -390,8 +468,15 @@ bool user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write
         for (uintptr_t va = ROUNDDOWN(addr, PGSIZE); va < end; va += PGSIZE)
         {
             pte_t *ptep = get_pte(mm->pgdir, va, 0);
-            uint32_t required = PTE_V | PTE_U | (write ? PTE_W : PTE_R);
+            uint32_t required = PTE_V | PTE_U | PTE_R;
             if (ptep == NULL || (*ptep & required) != required)
+                return 0;
+            // COW 与 W 不能同时出现；先检查完整区间，避免跨页复制到一半才拒绝。
+            if ((*ptep & (PTE_W | PTE_COW)) == (PTE_W | PTE_COW))
+                return 0;
+            // COW 是暂时只读：VMA 已确认可写，写前再由 copy_to_user 私有化。
+            if (write && !(*ptep & PTE_W) &&
+                (*ptep & (PTE_COW | PTE_R)) != (PTE_COW | PTE_R))
                 return 0;
         }
         return 1;

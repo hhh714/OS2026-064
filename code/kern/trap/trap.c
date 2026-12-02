@@ -121,6 +121,16 @@ void exception_handler(struct trapframe *tf)
         tf->epc += 4;
         syscall();
         return;
+    case CAUSE_STORE_PAGE_FAULT:
+        if (current != NULL && !trap_in_kernel(tf))
+        {
+            int ret = cow_resolve(current->mm, tf->tval);
+            if (ret == 0)
+                return; // 写操作尚未完成：epc 不前移，返回后重试原指令。
+            if (ret == -E_NO_MEM)
+                do_exit(-E_NO_MEM);
+        }
+        break;
     case CAUSE_BREAKPOINT:
         if (trap_in_kernel(tf))
         {

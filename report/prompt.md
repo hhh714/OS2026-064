@@ -1,6 +1,6 @@
 # Lab5 提示词与接口规格
 
-本文按用户态执行、系统调用、进程复制与进程回收整理任务规格。各项采用 Prompt、Rely、Guarantee、Specification 四段结构，内容对应当前工程的实际接口。本文为最终实现的规格整理，不是原始对话或开发轮次记录。
+本文按用户态执行、系统调用、进程复制与进程回收整理任务规格。各项采用 Prompt、Rely、Guarantee、Specification 四段结构，内容对应当前工程的实际接口。本文为最终实现的规格整理，不是原始对话或开发轮次记录。COW 的页面状态与验证见 [COW Challenge](cow.md)。
 
 ## 一、用户程序加载与用户态返回
 
@@ -53,12 +53,13 @@
 - 用户 ecall 进入 `CAUSE_USER_ECALL` 分支，ecall 长度为 4 字节。
 - 内核运行期间 `sscratch=0`；返回用户态前，sscratch 保存下一次陷入所用的内核栈顶。
 - `trap()` 临时将当前 TrapFrame 安装为 `current->tf`，供分发器使用。
-- `user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write)` 是用户地址检查接口；实际访问仍由调用方执行。
+- `user_mem_check(struct mm_struct *mm, uintptr_t addr, size_t len, bool write)` 是用户地址检查接口，不分配或复制页面；内核向用户写入通过 `copy_to_user` 完成。
+- `PTE_COW=0x100` 标识暂时只读的 COW 页；`cow_resolve(struct mm_struct *mm, uintptr_t addr)` 处理合法的 COW 写入。
 - 当前服务包括 exit、fork、wait、exec、yield、kill、getpid、putc 和 pgdir。
 
 ### [GUARANTEE]
 
-用户封装、异常处理和内核分发表使用一致的取参与返回约定。非法编号返回 `-E_INVAL`，不越界读取分发表。用户异常使用进程退出路径，未预期内核异常保留 panic 行为。
+用户封装、异常处理和内核分发表使用一致的取参与返回约定。非法编号返回 `-E_INVAL`，不越界读取分发表。合法 COW 写异常处理后重试原指令；无法修复的用户异常使用进程退出路径，未预期内核异常保留 panic 行为。
 
 ### [SPECIFICATION]
 
@@ -68,9 +69,13 @@
 
 **栈切换：** 用户陷入时保存用户 sp 并取得内核栈；内核陷入继续使用当前内核栈。保存现场后清零 sscratch，返回用户态前重新设置内核栈顶。恢复通用寄存器时最后恢复 sp。
 
-**地址校验：** 先检查地址长度运算是否溢出；用户 mm 下要求区间完整处于用户地址范围，VMA 连续覆盖且权限满足请求，实际 PTE 具有 V、U 和所需读写位。不为校验创建缺失页表。内核线程没有用户 mm 时，按既有 KERN_ACCESS 规则检查。
+**地址校验：** 先检查地址长度运算是否溢出；用户 mm 下要求区间完整处于用户地址范围，VMA 连续覆盖且权限满足请求，实际 PTE 具有 V、U、R。逻辑写请求要求可写 PTE，或可由 COW 恢复的只读 PTE；拒绝 W 与 COW 同时存在的非法组合。不为校验创建缺失页表或复制页面。内核线程没有用户 mm 时，按既有 KERN_ACCESS 规则检查。
 
-**异常：** 本实验没有按需分页；非法用户访问应终止出错进程，不能错误地让内核继续访问无效用户地址，也不能将所有用户错误都升级为内核 panic。
+**COW 写异常：** 仅对可写 VMA 中带 V、U、R、COW 且 W 为零的映射调用恢复路径。引用大于 1 时先申请并复制整页，再替换当前映射；引用等于 1 时直接恢复 W。两条路径清除 COW 并同步 TLB，成功后不推进 epc。分配失败保留原映射，用户进程以内存不足错误退出。
+
+**内核写回：** `copy_to_user` 在本地中断保护下检查整个范围、准备所有 COW 页，再查询当前 PTE 并逐页写入。不得使用分离前缓存的物理地址。准备失败不写入部分目标数据，已完成的页面分离可以保留。
+
+**异常边界：** 本实验没有按需分页；真正只读页、保护页、内核页及普通未映射地址不能通过 COW 恢复。非法用户访问终止出错进程，不能将所有用户错误都升级为内核 panic。
 
 **验证：** 检查 getpid 返回值、非法调用号、epc 前移、badarg、内核地址读取和代码页写入。模拟 TrapFrame 的测试仅验证 C 层分发，不能替代真实用户态执行测试。
 
@@ -78,7 +83,7 @@
 
 ### [PROMPT]
 
-完成 `do_fork`、`copy_mm`、`copy_thread`、`dup_mmap` 与 `copy_range` 的协作，支持普通用户 fork 的独立页面复制，以及明确指定 CLONE_VM 时的地址空间共享。
+完成 `do_fork`、`copy_mm`、`copy_thread`、`dup_mmap` 与 `copy_range_cow` 的协作，支持普通用户 fork 的写时复制，以及明确指定 CLONE_VM 时的地址空间共享。
 
 保留现有 PCB、进程关系、调度和页表接口。特别检查部分复制失败的回滚，不把普通 fork 改成共享可写页面，也不把现有 share 参数当成写时复制实现。
 
@@ -87,8 +92,8 @@
 - PCB 包含 parent、cptr、optr、yptr、mm、pgdir、tf、context 和独立内核栈。
 - `do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)` 返回子 PID 或负错误码。
 - `copy_mm` 对没有用户 mm 的内核线程、CLONE_VM 和普通 fork 分别处理。
-- `dup_mmap` 逐个复制 VMA，并以 share=0 调用 `copy_range`。
-- `copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)` 操作页对齐用户区间；普通复制为有效源页分配新页并复制内容。
+- `dup_mmap` 逐个复制 VMA，并调用 `copy_range_cow(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end)`。
+- 原 `copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)` 接口保留立即复制与显式共享语义；其 share 参数不是 COW 开关。
 - `page_insert` 维护映射引用，`exit_mmap`、`put_pgdir`、`mm_destroy` 分层释放地址空间。
 
 ### [GUARANTEE]
@@ -99,15 +104,17 @@
 
 **初始化：** 新 PCB 字段具有明确初值，退出码、等待状态和亲属指针不得含未初始化数据；检查进程数量限制。
 
-**地址空间：** 无用户 mm 时不复制用户页；CLONE_VM 增加原 mm 引用；普通 fork 建立新 mm 与根页表，保留公共内核映射，复制 VMA、用户页内容和访问权限。未映射源页保持未映射。
+**地址空间：** 无用户 mm 时不复制用户页；CLONE_VM 增加原 mm 引用；普通 fork 建立新 mm 与根页表，保留公共内核映射并复制 VMA。用户页先共享物理页，每个新映射增加一次页引用；原可写页在父子两侧清除 W、设置 COW，已经是 COW 的页在嵌套 fork 中继续保持保护。真正只读页不增加 COW，未映射源页保持未映射。
+
+**安装顺序：** 单页先成功安装子映射，再保护父 PTE 并同步父地址的 TLB。不能让父进程继续使用旧的可写翻译。整体完成后再发布子进程。
 
 **返回现场：** 子 TrapFrame 位于新内核栈，a0=0，用户 sp 与调用约定一致。context 首次进入 forkret，再通过 Trap 返回现场继续执行。父返回值由系统调用路径写回。
 
 **发布顺序：** 资源与现场准备成功后，在本地中断保护下分配 PID、登记哈希和父子链、更新计数并唤醒。
 
-**失败清理：** 未成功安装的新页由 copy_range 释放；已安装页和已复制区间由 copy_mm 的失败路径统一回收；do_fork 回收内核栈与 PCB。清理不得影响父进程映射，也不得重复释放。
+**失败清理：** `copy_mm` 撤销已安装的子映射，减少共享页引用，并释放页表与 mm；`do_fork` 回收内核栈与 PCB。父进程可以保留安全的 COW 状态，引用降到 1 后由下一次写入直接恢复 W。清理不得破坏父数据，不得重复释放或泄漏引用。
 
-**验证：** 用 exectest 的私有变量检查父子隔离；用 forktree 检查多层关系；用 forkoom 耗尽内存后回收全部孩子，再次 fork 并检查退出码 42。必须同时验证失败返回和恢复后可继续使用。
+**验证：** COW 内核断言检查写入前父子 PFN 相同、W/COW 权限与引用正确，写入后仅写入方分离，并检查独占恢复、嵌套 fork、只读保护、分配失败和资源回收。用户 `cowtest` 检查真实写异常与内核写回；exectest 继续检查私有变量隔离，forktree 检查多层关系，forkoom 检查内存不足后回收全部孩子、再次 fork 并取得退出码 42。
 
 ## 四、等待、退出、终止与调度
 
@@ -132,11 +139,11 @@ wait 仅回收当前进程的孩子，退出码传递正确；exit 释放用户�
 
 ### [SPECIFICATION]
 
-**wait：** 写退出码前检查结果指针。存在匹配僵尸时读取退出码、注销关系、释放栈和 PCB；不存在匹配孩子时返回错误；存在但未退出时登记睡眠和 WT_CHILD 后调度。条件检查与睡眠登记处于同一临界区，恢复后重新检查条件并处理 PF_EXITING。
+**wait：** 写退出码前检查结果指针，睡眠恢复后重新核验。存在匹配僵尸时，经 `copy_to_user` 写回退出码，成功后注销关系、释放栈和 PCB；写回失败保留孩子与退出结果。不存在匹配孩子时返回错误；存在但未退出时登记睡眠和 WT_CHILD 后调度。条件检查与睡眠登记处于同一临界区，恢复后重新检查条件并处理 PF_EXITING。
 
 **exit：** 先切换到安全内核页表，解除 mm 引用，最后一个引用消失时清理用户资源。再设置僵尸状态与退出码，唤醒等待中的父进程。把所有孩子移交 init，已有僵尸也应通知相应等待者。当前栈和 PCB 暂不释放；调度出去后不应再次运行僵尸。
 
-**页表清理：** 先撤销全部 VMA 的数据映射，再回收空的中间页表。释放前检查整张表是否为空，不能仅因为当前区间已清空就破坏其他区间的路径。
+**页表清理：** 先撤销全部 VMA 的数据映射，共享物理页减少引用、归零才释放，再回收空的中间页表。释放前检查整张表是否为空，不能仅因为当前区间已清空就破坏其他区间的路径。
 
 **kill 与 yield：** kill 拒绝无效目标及受保护的 idle/init，对可终止目标设置退出标志，唤醒可中断等待；yield 设置重调度需求，用户返回路径执行切换。时钟能使忙循环用户程序进入调度检查。
 
@@ -152,9 +159,9 @@ wait 仅回收当前进程的孩子，退出码传递正确；exit 释放用户�
 
 ### [RELY]
 
-本次已确认环境为 WSL2 Ubuntu 22.04.5 LTS、riscv64-unknown-elf-gcc 10.2.0、gdb-multiarch 12.1、QEMU 7.0.0 与 OpenSBI v1.0。运行副本使用 `-march=rv64imac` 兼容本次工具链，其他 ABI 参数保持原设置。
+11 月 30 日基础版本的环境为 WSL2 Ubuntu 22.04.5 LTS、riscv64-unknown-elf-gcc 10.2.0、gdb-multiarch 12.1、QEMU 7.0.0 与 OpenSBI v1.0。当时运行副本使用 `-march=rv64imac` 兼容工具链，其他 ABI 参数保持原设置。12 月 2 日 COW 版本使用 Ubuntu 24.04.4、GCC 13.2.0 和 QEMU 8.2.2，完整环境见 [COW 验证](cow.md#7-运行与验证)。
 
-基础评分通过临时副本注入测试；额外脚本位于 `tools/check_user_programs.py`。无程序名运行曾在参数解析时出现 `invalid choice: []`，本次通过显式传入五个名称执行，不修改断言。
+基础评分通过临时副本注入测试；额外脚本位于 `tools/check_user_programs.py`，COW 内核断言脚本位于 `tools/check_cow.py`。11 月 30 日无程序名运行曾出现 `invalid choice: []`，当时通过显式传入五个名称完成检查；当前默认列表和 COW 版本需按下列命令验证。
 
 ### [GUARANTEE]
 
@@ -162,7 +169,7 @@ wait 仅回收当前进程的孩子，退出码传递正确；exit 释放用户�
 
 ### [SPECIFICATION]
 
-**构建：** 核对工具版本；本次旧 GCC 无法识别原 `rv64imac_zicsr_zifencei` 写法，运行副本调整为 rv64imac 后清理重建。不把这一环境兼容处理说成内核算法修复。
+**构建：** 核对工具版本。11 月 30 日旧 GCC 无法识别原 `rv64imac_zicsr_zifencei` 写法，当时运行副本调整为 rv64imac 后清理重建；当前 Makefile 自动探测并选择上述参数或 `rv64imac`，允许 `RISCV_ARCH` 覆盖。12 月 2 日原生 GCC 13.2 使用带独立扩展的参数直接构建，历史兼容处理与内核算法修改分别记录。
 
 **执行命令：**
 
@@ -172,15 +179,20 @@ make
 make qemu
 # 退出 QEMU 后继续
 make grade
-python3 tools/check_user_programs.py hello forktree waitkill exectest forkoom
+python3 tools/check_user_programs.py
+python3 tools/check_cow.py
 ```
 
 **默认程序验收：** 出现 hello 输出、全部用户进程退出、内存检查通过及 K> 提示符。
 
 **基础评分验收：** 查看各程序 result、output 和最终分数，不仅检查编译成功。
 
-**额外测试验收：** 五个程序分别通过，并完成资源回收；日志保存于 obj/user-checks，脚本结束后恢复默认 hello 映像。
+**额外测试验收：** 原五个程序与新增 cowtest 分别通过，并完成资源回收；日志保存于 obj/user-checks，脚本结束后恢复默认 hello 映像。不带程序名执行应能选择默认测试列表。
+
+**COW 验收：** 内核断言直接核对物理页与权限，避免仅凭用户变量隔离推断实现了 COW；完整场景与结果见 [COW Challenge](cow.md)。旧物理地址写入用例仅在测试副本演示隔离被破坏的原因，不作为真实 Linux Dirty COW 漏洞复现。
 
 **失败处理：** 编译错误、参数解析错误、用户断言失败、内核 panic 和超时分别记录。testbss 的主动越界测试引发编译警告，应结合其测试目的与实际结果说明，不能删掉测试写入来消除警告。
 
-**本次已取得的证据：** 默认 hello 运行及回收通过；基础评分为 130/130；额外五项全部通过。截图分别见 [默认程序](images/01-hello.jpg)、[基础评分](images/02-grade.jpg)、[额外测试](images/03-user-checks.jpg)。这些是实际验证结果，不代表写时复制、按需分页或多核机制已经实现。
+**基础版本已取得的证据：** 2026 年 11 月 30 日默认 hello 运行及回收通过；基础评分为 130/130；额外五项全部通过。截图分别见 [默认程序](images/01-hello.jpg)、[基础评分](images/02-grade.jpg)、[额外测试](images/03-user-checks.jpg)。这些历史截图对应引入 COW 之前的版本；COW 版本的实测结果在专项文档另行记录，按需分页与多核机制仍不属于当前实现范围。
+
+**COW 版本已取得的证据：** 2026 年 12 月 2 日内核专项八组、默认用户程序六项均通过，基础评分为 130/130；每项用户程序均完成退出与资源回收。具体断言和未直接触发的失败出口见 [COW Challenge](cow.md)。

@@ -33,11 +33,15 @@ HOSTCFLAGS	:= -Wall -O2
 GDB		:= $(shell command -v $(GCCPREFIX)gdb 2>/dev/null || command -v gdb-multiarch 2>/dev/null)
 
 CC		:= $(GCCPREFIX)gcc
+# 新工具链把 CSR/fence.i 拆成独立扩展；旧工具链使用原 rv64imac 写法。
+ifndef RISCV_ARCH
+RISCV_ARCH := $(shell $(CC) -march=rv64imac_zicsr_zifencei -mabi=lp64 -x c -c /dev/null -o /dev/null >/dev/null 2>&1 && echo rv64imac_zicsr_zifencei || echo rv64imac)
+endif
 CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
-CFLAGS  += -march=rv64imac_zicsr_zifencei -mabi=lp64 -msmall-data-limit=0 -mno-relax
+CFLAGS  += -march=$(RISCV_ARCH) -mabi=lp64 -msmall-data-limit=0 -mno-relax
 CTYPE	:= c S
 
 LD      := $(GCCPREFIX)ld
