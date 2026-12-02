@@ -12,6 +12,15 @@
 
 Makefile 自动探测编译器是否接受 `rv64imac_zicsr_zifencei`，不接受时选择 `rv64imac`；需要指定 ISA 时可通过 `RISCV_ARCH` 覆盖。
 
+2026 年 12 月 2 日，当前 COW 代码在以下两套工具链中实际编译、运行通过：
+
+| Ubuntu 用户空间 | RISC-V GCC | QEMU / OpenSBI | GDB | Python |
+| --- | --- | --- | --- | --- |
+| 24.04.4（WSL） | 13.2.0 | 8.2.2 / 1.3 | 15.1 | 3.12.3 |
+| 22.04.5（WSL 中的隔离环境） | 10.2.0 | 7.0.0 / 1.0 | 12.1 | 3.10.12 |
+
+两套环境均通过基础评分 130/130、八组 COW 内核检查和六项用户程序回归。旧版环境还验证了 `make debug` 与 `make gdb` 的连接、断点及寄存器查看。具体测试范围见 [COW 验证](report/cow.md#7-运行与验证)。
+
 ## 编译与运行
 
 ```bash
@@ -22,6 +31,18 @@ make qemu
 ```
 
 默认运行 `hello` 用户程序。程序结束并完成资源回收检查后进入 `K>` 内核监视器。退出 QEMU：先按 `Ctrl+A`，松开后按 `X`。
+
+已有仓库可在仓库根目录更新 `lab5` 分支，再清理旧的编译产物：
+
+```bash
+git switch lab5
+git pull --ff-only origin lab5
+cd code
+make clean
+make
+```
+
+更新源码或切换编译器后先执行 `make clean`，避免沿用旧工具链生成的目标文件。
 
 ## 测试
 
