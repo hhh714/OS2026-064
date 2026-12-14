@@ -55,3 +55,8 @@ print_pgdir(void) {
     sys_pgdir();
 }
 
+
+unsigned int gettime_msec(void) { return (unsigned int)sys_gettime(); }
+void lab6_setpriority(uint32_t priority) { sys_lab6_set_priority(priority); }
+int sched_hint(uint32_t ticks) { return sys_sched_hint(ticks); }
+int sched_getstat(struct sched_stat *out) { return sys_sched_stat(out); }

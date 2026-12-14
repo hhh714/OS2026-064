@@ -1,4 +1,4 @@
-PROJ	:= lab5
+PROJ	:= lab6
 EMPTY	:=
 SPACE	:= $(EMPTY) $(EMPTY)
 SLASH	:= /
@@ -33,7 +33,6 @@ HOSTCFLAGS	:= -Wall -O2
 GDB		:= $(shell command -v $(GCCPREFIX)gdb 2>/dev/null || command -v gdb-multiarch 2>/dev/null)
 
 CC		:= $(GCCPREFIX)gcc
-# 新工具链把 CSR/fence.i 拆成独立扩展；旧工具链使用原 rv64imac 写法。
 ifndef RISCV_ARCH
 RISCV_ARCH := $(shell $(CC) -march=rv64imac_zicsr_zifencei -mabi=lp64 -x c -c /dev/null -o /dev/null >/dev/null 2>&1 && echo rv64imac_zicsr_zifencei || echo rv64imac)
 endif
@@ -42,6 +41,14 @@ CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
 CFLAGS  += -march=$(RISCV_ARCH) -mabi=lp64 -msmall-data-limit=0 -mno-relax
+# 切换算法会触发重新编译，避免运行到上一次算法的旧目标文件。
+SCHED ?= stride
+SELFTEST ?= 0
+VALID_SCHED := rr stride fifo sjf priority cfs
+ifeq ($(filter $(SCHED),$(VALID_SCHED)),)
+$(error SCHED must be one of $(VALID_SCHED))
+endif
+CFLAGS += -DSCHED_$(SCHED) -DSCHED_SELFTEST=$(SELFTEST)
 CTYPE	:= c S
 
 LD      := $(GCCPREFIX)ld
@@ -197,6 +204,12 @@ $(call create_target,ucore.img)
 
 $(call finish_all)
 
+.PHONY: FORCE
+$(OBJDIR)/.build-config: FORCE | $(OBJDIR)/
+	@printf '%s\n' '$(CC) $(CFLAGS) $(LDFLAGS)' > $@.tmp
+	@if ! cmp -s $@.tmp $@; then mv $@.tmp $@; else rm -f $@.tmp; fi
+$(ALLOBJS): $(OBJDIR)/.build-config
+
 IGNORE_ALLDEPS	= clean \
 				  dist-clean \
 				  grade \
@@ -266,7 +279,7 @@ TOUCH_FILES		:= kern/process/proc.c
 
 MAKEOPTS		:= --quiet --no-print-directory
 
-GRADE_TMP	:= /tmp/lab5_grade
+GRADE_TMP	:= /tmp/lab6_grade
 
 grade:
 	$(V)$(MAKE) $(MAKEOPTS) clean

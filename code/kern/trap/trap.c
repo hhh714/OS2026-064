@@ -15,6 +15,7 @@
 #include <sched.h>
 #include <sync.h>
 #include <sbi.h>
+#include <proc.h>
 
 #define TICK_NUM 100
 
@@ -104,7 +105,10 @@ static void interrupt_handler(struct trapframe *tf)
         clock_set_next_event();
         ticks++;
         if (current != NULL)
-            current->need_resched = 1;
+        {
+            //lab6 function1-2：时钟只报告节拍，由当前调度类处理时间片。
+            sched_class_proc_tick(current);
+        }
         return;
     }
     print_trapframe(tf);
@@ -121,16 +125,6 @@ void exception_handler(struct trapframe *tf)
         tf->epc += 4;
         syscall();
         return;
-    case CAUSE_STORE_PAGE_FAULT:
-        if (current != NULL && !trap_in_kernel(tf))
-        {
-            int ret = cow_resolve(current->mm, tf->tval);
-            if (ret == 0)
-                return; // 写操作尚未完成：epc 不前移，返回后重试原指令。
-            if (ret == -E_NO_MEM)
-                do_exit(-E_NO_MEM);
-        }
-        break;
     case CAUSE_BREAKPOINT:
         if (trap_in_kernel(tf))
         {

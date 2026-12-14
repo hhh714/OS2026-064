@@ -63,3 +63,8 @@ sys_pgdir(void) {
     return syscall(SYS_pgdir, 0, 0, 0, 0, 0);
 }
 
+
+int sys_gettime(void) { return syscall(SYS_gettime, 0, 0, 0, 0, 0); }
+void sys_lab6_set_priority(uint64_t p) { syscall(SYS_lab6_set_priority, p, 0, 0, 0, 0); }
+int sys_sched_hint(uint32_t ticks) { return syscall(SYS_sched_hint, ticks, 0, 0, 0, 0); }
+int sys_sched_stat(struct sched_stat *out) { return syscall(SYS_sched_stat, (uintptr_t)out, 0, 0, 0, 0); }

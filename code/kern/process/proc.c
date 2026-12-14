@@ -95,6 +95,14 @@ static struct proc_struct *alloc_proc(void)
         proc->pgdir = boot_pgdir_pa;
         list_init(&proc->list_link);
         list_init(&proc->hash_link);
+        //lab6 function1-1：PCB 清零后还要把链表节点初始化为自环。
+        proc->rq = NULL;
+        list_init(&proc->run_link);
+        proc->time_slice = 0;
+        skew_heap_init(&proc->lab6_run_pool);
+        proc->lab6_stride = 0;
+        proc->lab6_priority = 1;
+        proc->sched_expected_ticks = 1;
     }
     return proc;
 }
@@ -325,7 +333,7 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3：内核线程没有用户 mm；普通 fork 使用 COW，CLONE_VM 显式共享 mm。
+//lab5 function3：内核线程没有用户 mm；普通 fork 复制，CLONE_VM 显式共享。
 static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)
 {
     struct mm_struct *oldmm = current->mm, *mm;
@@ -381,6 +389,8 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
     if (proc == NULL)
         return ret;
     proc->parent = current;
+    // fork 继承调度权重；子进程仍可通过系统调用设置自己的优先级。
+    proc->lab6_priority = current->lab6_priority;
     if ((ret = setup_kstack(proc)) != 0)
         goto fail_proc;
     if ((ret = copy_mm(clone_flags, proc)) != 0)
@@ -564,19 +574,7 @@ int do_wait(int pid, int *code_store)
         if (child != NULL)
         {
             if (code_store != NULL)
-            {
-                // wait 可能睡眠后再醒来，重新检查目标；内核写入同样必须处理 COW。
-                if (!user_mem_check(current->mm, (uintptr_t)code_store, sizeof(*code_store), 1))
-                {
-                    local_intr_restore(intr_flag);
-                    return -E_INVAL;
-                }
-                if (!copy_to_user(current->mm, code_store, &child->exit_code, sizeof(*code_store)))
-                {
-                    local_intr_restore(intr_flag);
-                    return -E_NO_MEM; // 结果尚未写回，不回收孩子，允许调用者重试。
-                }
-            }
+                *code_store = child->exit_code;
             unhash_proc(child);
             remove_links(child);
             put_kstack(child);
@@ -694,7 +692,7 @@ static int user_main(void *arg)
 #ifdef TEST
     KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
 #else
-    KERNEL_EXECVE(hello);
+    KERNEL_EXECVE(priority);
 #endif
     panic("user_main: exec failed\n");
 }
@@ -745,3 +743,14 @@ void proc_init(void)
 
 
 
+
+// lab6：优先级数值越大，Stride/CFS 分到的 CPU 份额越多。
+void lab6_set_priority(uint32_t priority)
+{
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    current->lab6_priority = priority == 0 ? 1 : priority;
+    sched_priority_changed(current);
+    cprintf("set priority to %u\n", current->lab6_priority);
+    local_intr_restore(intr_flag);
+}

@@ -1,71 +1,94 @@
-# uCore Lab5：用户进程与系统调用
+# uCore Lab6：进程调度
 
-本分支存放 Lab5 代码，源码位于 `code/`。
+Lab5 让用户程序能够创建、运行、退出；Lab6 研究多个就绪进程如何分配 CPU。时钟中断报告一个节拍，调度器扣减时间片或记录运行时间；需要换人时，将仍可运行的当前进程重新排队，选择下一个进程，再沿用前面实验的上下文切换。
 
-主要内容包括用户程序加载与用户态返回、系统调用分发、进程创建、执行新程序、等待与退出，以及地址空间复制和资源回收。用户内存采用预先映射方式；普通 fork 使用写时复制（COW），先共享物理页，写入时再分离。
+## 已实现的算法
 
-实验报告见 [report/report.md](report/report.md)，COW 的页状态转换、内核写回、失败处理及 Dirty COW 分析见 [report/cow.md](report/cow.md)。
+| `SCHED` | 策略 | 行为 |
+| --- | --- | --- |
+| `rr` | Round Robin，必做 | 按队列轮流运行，默认时间片为 5 个节拍，约 50 ms。 |
+| `stride` | Stride，必做、默认 | 选择累计步长最小的进程；优先级数值越大，长期 CPU 份额越多。 |
+| `fifo` | FIFO，Challenge 1 | 按入队顺序运行，直到退出、阻塞或主动让出 CPU。 |
+| `sjf` | SJF，Challenge 1 | 选择预估 CPU 段最短的进程，非抢占；通过 `sched_hint()` 声明估计值。 |
+| `priority` | 固定优先级，Challenge 1 | 优先运行数值较大的优先级，同级按时间片轮转；高优先级任务就绪或当前任务降低优先级时重新评估。 |
+| `cfs` | 加权 CFS 教学实现，Challenge 2 | 按实际运行节拍累计虚拟运行时间，选择虚拟时间最小者；相同虚拟时间按入队顺序轮转。 |
 
-## 构建环境
+这些实现面向单核 QEMU。SJF 的估计值需要任务提供，估计不准会影响结果。固定优先级可能让低优先级任务长时间等待。CFS 使用实验现有的斜堆和 10 ms 节拍，实现虚拟运行时间、权重、最小虚拟时间和唤醒定位；Linux 的完整实现还包含更精细的计时、红黑树、多核与组调度等机制。设计参考 [Linux CFS 文档](https://docs.kernel.org/scheduler/sched-design-CFS.html)。
 
-在 Linux 或 WSL Ubuntu 中使用 GNU Make、Python 3、`riscv64-unknown-elf-gcc`、`qemu-system-riscv64`、GDB 和 `bc`。GDB 可使用 `riscv64-unknown-elf-gdb` 或 `gdb-multiarch`；QEMU 通过默认 OpenSBI 启动内核。
-
-Makefile 自动探测编译器是否接受 `rv64imac_zicsr_zifencei`，不接受时选择 `rv64imac`；需要指定 ISA 时可通过 `RISCV_ARCH` 覆盖。
-
-2026 年 12 月 2 日，当前 COW 代码在以下两套工具链中实际编译、运行通过：
-
-| Ubuntu 用户空间 | RISC-V GCC | QEMU / OpenSBI | GDB | Python |
-| --- | --- | --- | --- | --- |
-| 24.04.4（WSL） | 13.2.0 | 8.2.2 / 1.3 | 15.1 | 3.12.3 |
-| 22.04.5（WSL 中的隔离环境） | 10.2.0 | 7.0.0 / 1.0 | 12.1 | 3.10.12 |
-
-两套环境均通过基础评分 130/130、八组 COW 内核检查和六项用户程序回归。旧版环境还验证了 `make debug` 与 `make gdb` 的连接、断点及寄存器查看。具体测试范围见 [COW 验证](report/cow.md#7-运行与验证)。
+选择策略时，RR 适合需要轮流响应的交互任务；时间片太长会增加等待，太短会增加切换。FIFO 简单，适合顺序批处理，但长任务会挡住后面的短任务。SJF 在长度估计可靠时可以降低平均等待时间，持续出现短任务时长任务可能挨饿。固定优先级适合明确区分紧急程度的任务，需要额外机制防止低优先级挨饿。Stride 适合按权重分配长期 CPU 份额，主动让出也会消耗一次步长；CFS 根据实际运行时间计费，更适合混合不同运行习惯的任务。实验未提供实时截止期或多核负载均衡保证。
 
 ## 编译与运行
 
+在 Linux 或 WSL Ubuntu 中运行：
+
 ```bash
-git clone --branch lab5 --single-branch https://github.com/hhh714/OS2026-064.git
+git clone --branch lab6 --single-branch https://github.com/hhh714/OS2026-064.git
 cd OS2026-064/code
 make
+make grade
 make qemu
 ```
 
-默认运行 `hello` 用户程序。程序结束并完成资源回收检查后进入 `K>` 内核监视器。退出 QEMU：先按 `Ctrl+A`，松开后按 `X`。
+默认运行 Stride 调度下的 `priority` 程序，完成后进入 `K>` 内核监视器。退出 QEMU：先按 `Ctrl+A`，松开后按 `X`。
 
-已有仓库可在仓库根目录更新 `lab5` 分支，再清理旧的编译产物：
+切换调度器和测试程序可以直接用一条命令：
 
 ```bash
-git switch lab5
-git pull --ff-only origin lab5
-cd code
-make clean
-make
+make SCHED=rr run-priority
+make SCHED=stride run-fairshare
+make SCHED=fifo run-schedbench
+make SCHED=sjf run-schedbench
+make SCHED=priority run-prioritycheck
+make SCHED=cfs run-fairshare
 ```
 
-更新源码或切换编译器后先执行 `make clean`，避免沿用旧工具链生成的目标文件。
+每次命令都显式传入需要的 `SCHED`；不传时使用默认的 `stride`。构建系统会检测编译配置变化并重新编译，避免混用旧算法的目标文件。工具链使用 `riscv64-unknown-elf-gcc`、`qemu-system-riscv64` 和 Python 3。
 
-## 测试
+## 验证
 
 ```bash
+# 官方评分：RR、Stride、优先级示例和基础检查
 make grade
+
+# 六种算法的边界测试、用户程序和定量比较
+python3 tools/check_schedulers.py
+
+# 继承自 Lab5 的进程与内存回收检查
 python3 tools/check_user_programs.py
-python3 tools/check_cow.py
+
+# 启动时显示额外调度器自测结果
+make SELFTEST=1 qemu
 ```
 
-`make grade` 使用临时目录注入评分测试，检查用户态异常、系统调用和进程控制等功能。额外测试脚本依次运行 `hello`、`forktree`、`waitkill`、`exectest`、`cowtest`、`forkoom`，检查程序执行和资源回收；结束后恢复默认的 `hello` 映像，日志保存在 `obj/user-checks/`。`check_cow.py` 在临时副本注入内核断言，直接核验物理页共享、权限、引用、失败回滚和内核写入路径，覆盖范围见 COW 文档。
+综合检查保留每个程序的编译日志和 QEMU 日志，并生成 `../validation/schedulers/benchmark.csv` 和 `cpu-shares.json`。`schedbench` 比较长短混合、等长、主动让出三组工作负载，记录响应、等待、周转、CPU 时间和调度次数。各进程在共同释放时间之前轮流等待，因此 FIFO 的首个执行者可能随运行变化；这些测量的粒度为 10 ms。
 
-运行指定程序：
+`fairshare` 在共同的 400 节拍窗口里直接读取内核统计的 CPU 节拍：RR 应大致均分；Stride、CFS 应接近权重 1∶2∶3∶4∶5；固定优先级展示最高优先级任务占据 CPU 的情况。短时间测量会有时间片、启动顺序和取整误差，不能把原始 `priority` 程序打印的整数比值当作精确比例。
+
+调试需要两个终端，先启动暂停等待连接的 QEMU，再连接 GDB：
 
 ```bash
-make run-forktree
-make run-exectest
-make run-forkoom
-make run-cowtest
-make build-hello
+# 终端一
+make debug
+
+# 终端二，同一目录
+make gdb
 ```
 
-切换测试程序会重新生成内核映像；需要恢复默认示例时运行 `make build-hello`。
+## 代码入口
 
-## 调试
+- 进程调度框架见 `code/kern/schedule/sched.c`。RR 和 Stride 分别在同目录的 `default_sched.c`、`default_sched_stride.c`。
+- Challenge 1 的 FIFO、SJF 和固定优先级在 `code/kern/schedule/sched_extra.c`。Challenge 2 的加权 CFS 在 `code/kern/schedule/sched_cfs.c`。
+- `code/kern/process/proc.c` 初始化进程的调度字段并处理 fork 时的优先级继承。`code/kern/trap/trap.c` 把时钟节拍交给调度器。
+- 用户态测试在 `code/user/` 下，主要有 `schedbench.c`、`fairshare.c` 和 `prioritycheck.c`。
 
-在第一个终端运行 `make debug`，然后在第二个终端进入同一 `code` 目录运行 `make gdb`。QEMU 启动时会暂停，等待 GDB 连接后继续执行。
+## QEMU 实测结果
+
+2026-12-14，在 WSL Ubuntu 24.04、RISC-V GCC 13.2.0、QEMU 8.2.2 下从干净源码构建。`make grade` 得分 60/60，`check_schedulers.py` 通过全部六种调度器，`check_user_programs.py` 的五个进程回归用例全部通过。
+
+在 `schedbench` 的长短混合任务中，五个任务需要的 CPU 时间分别为 240、40、120、20、80 ms。本轮平均等待时间如下。SJF 根据任务提供的预计长度安排短任务先运行，减少了它们等待长任务完成的时间。
+
+| 调度策略 | RR | Stride | FIFO | SJF | 固定优先级 | CFS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 平均等待（ms） | 218 | 174 | 268 | 96 | 166 | 210 |
+
+在 `fairshare` 的 400 个节拍内，五个进程的权重依次是 1、2、3、4、5。CFS 实测分别获得 27、53、80、106、134 个节拍，接近按权重计算的 26.7、53.3、80、106.7、133.3。该结果反映本次单核负载下的 CPU 分配，复跑时具体数值会随启动时序略有变化。

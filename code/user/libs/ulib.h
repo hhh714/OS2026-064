@@ -2,6 +2,11 @@
 #define __USER_LIBS_ULIB_H__
 
 #include <defs.h>
+#include <schedstat.h>
+unsigned int gettime_msec(void);
+void lab6_setpriority(uint32_t priority);
+int sched_hint(uint32_t ticks);
+int sched_getstat(struct sched_stat *out);
 
 void __warn(const char *file, int line, const char *fmt, ...);
 void __noreturn __panic(const char *file, int line, const char *fmt, ...);

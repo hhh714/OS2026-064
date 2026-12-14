@@ -2,6 +2,11 @@
 #define __USER_LIBS_SYSCALL_H__
 
 #include <defs.h>
+#include <schedstat.h>
+int sys_gettime(void);
+void sys_lab6_set_priority(uint64_t priority);
+int sys_sched_hint(uint32_t ticks);
+int sys_sched_stat(struct sched_stat *out);
 
 int sys_exit(int64_t error_code);
 int sys_fork(void);
