@@ -100,19 +100,46 @@ extern struct mm_struct *check_mm_struct;
 static void interrupt_handler(struct trapframe *tf)
 {
     uintptr_t cause = tf->cause & ~((uintptr_t)1 << 63);
-    if (cause == IRQ_S_TIMER)
+    switch (cause)
     {
+    case IRQ_S_TIMER:
         clock_set_next_event();
         ticks++;
         if (current != NULL)
         {
-            //lab6 function1-2：时钟只报告节拍，由当前调度类处理时间片。
+            //lab6 function1-2 2414137：时钟只报告节拍，由当前调度类处理时间片。
             sched_class_proc_tick(current);
         }
-        return;
+        break;
+    case IRQ_U_SOFT:
+        cprintf("User software interrupt\n");
+        break;
+    case IRQ_S_SOFT:
+        cprintf("Supervisor software interrupt\n");
+        break;
+    case IRQ_M_SOFT:
+        cprintf("Machine software interrupt\n");
+        break;
+    case IRQ_U_TIMER:
+        cprintf("User timer interrupt\n");
+        break;
+    case IRQ_M_TIMER:
+        cprintf("Machine timer interrupt\n");
+        break;
+    case IRQ_U_EXT:
+        cprintf("User external interrupt\n");
+        break;
+    case IRQ_S_EXT:
+        cprintf("Supervisor external interrupt\n");
+        break;
+    case IRQ_M_EXT:
+        cprintf("Machine external interrupt\n");
+        break;
+    default:
+        cprintf("Unknown interrupt: cause %lu\n", (unsigned long)cause);
+        print_trapframe(tf);
+        break;
     }
-    print_trapframe(tf);
-    panic("unexpected interrupt: %lu\n", cause);
 }
 
 //lab5 function1：系统调用号在 a0，参数在 a1~a5，返回值写回 a0。

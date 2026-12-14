@@ -4,7 +4,7 @@
 #include <assert.h>
 #include <default_sched.h>
 
-//lab6 function2：队尾排队、队首运行；一个时间片默认包含 5 个时钟节拍。
+//lab6 function2 2414097：队尾排队、队首运行；一个时间片默认包含 5 个时钟节拍。
 static void RR_init(struct run_queue *rq)
 {
     list_init(&rq->run_list);

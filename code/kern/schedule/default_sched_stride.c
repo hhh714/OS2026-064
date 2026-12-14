@@ -5,7 +5,7 @@
 #include <default_sched.h>
 #include <stdio.h>
 
-//lab6 function3：每次选择累计步长最小的进程；优先级越大，增长越慢。
+//lab6 function3 2414077：每次选择累计步长最小的进程；优先级越大，增长越慢。
 // 小于 2^31，使活跃进程的步长差可用有符号减法跨越 uint32_t 回绕比较。
 #define BIG_STRIDE (1U << 30)
 

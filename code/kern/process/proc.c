@@ -95,7 +95,7 @@ static struct proc_struct *alloc_proc(void)
         proc->pgdir = boot_pgdir_pa;
         list_init(&proc->list_link);
         list_init(&proc->hash_link);
-        //lab6 function1-1：PCB 清零后还要把链表节点初始化为自环。
+        //lab6 function1-1 2414137：PCB 清零后还要把链表节点初始化为自环。
         proc->rq = NULL;
         list_init(&proc->run_link);
         proc->time_slice = 0;
